@@ -1,6 +1,6 @@
 use crate::codec::{Frame, Packet, StreamFrame};
 use crate::error::{ProtocolError, Result};
-use crate::flow::{ConnectionSendFlow, ReceiveCredit};
+use crate::flow::{ConnectionSendFlow, CreditAdjustment, ReceiveCredit};
 use crate::loss::{LossRecovery, SentFrame, SentPacket};
 use crate::ranges::AckState;
 use crate::session::config::SessionConfig;
@@ -117,6 +117,100 @@ impl Connection {
     pub fn finish_stream(&mut self, stream_id: u64) -> Result<u64> {
         self.ensure_active()?;
         self.ensure_send_stream(stream_id).finish()
+    }
+
+    /// Adjusts the receive memory budgets for the connection and for every
+    /// stream.  Passing the current budgets is a no-op that emits no control
+    /// frame, so a caller may invoke this repeatedly.
+    ///
+    /// Lowering a budget never revokes an absolute limit already announced to
+    /// the peer: stream data whose end is within the old `MaxStreamData` and
+    /// connection data within the old `MaxData` are still accepted.  New limits
+    /// are advertised only when consumption frees space, and then only enough
+    /// to keep the advertised space equal to the new budget.
+    pub fn set_receive_budget(
+        &mut self,
+        connection_window: u64,
+        stream_window: u64,
+    ) -> Result<CreditAdjustment> {
+        self.ensure_active()?;
+        let adjustment = self.receive_flow.set_windows(connection_window, stream_window);
+        if let Some(maximum) = adjustment.connection_maximum {
+            self.control_queue.push_back(Frame::MaxData { maximum });
+            self.events.push_back(ConnectionEvent::CreditRaised {
+                stream_id: None,
+                maximum,
+            });
+        }
+        for &(stream_id, maximum) in &adjustment.stream_maxima {
+            self.control_queue
+                .push_back(Frame::MaxStreamData { stream_id, maximum });
+            self.events.push_back(ConnectionEvent::CreditRaised {
+                stream_id: Some(stream_id),
+                maximum,
+            });
+        }
+        Ok(adjustment)
+    }
+
+    /// Convenience alias for [`Self::set_receive_budget`].
+    pub fn shrink_receive_budget(
+        &mut self,
+        connection_window: u64,
+        stream_window: u64,
+    ) -> Result<CreditAdjustment> {
+        self.set_receive_budget(connection_window, stream_window)
+    }
+
+    /// Current advertised receive maxima as the peer sees them.
+    pub fn receive_maximums(&self, stream_id: u64) -> (u64, u64) {
+        self.receive_flow.maximums(stream_id)
+    }
+
+    /// Bytes accepted but not yet consumed; this is the receive memory the
+    /// connection budget bounds.
+    pub fn receive_outstanding_bytes(&self) -> u64 {
+        self.receive_flow.outstanding_bytes()
+    }
+
+    /// The memory budgets currently configured for newly freed space.  These
+    /// are lower than the advertised maxima while previously promised space
+    /// is still draining.
+    pub fn receive_budgets(&self) -> (u64, u64) {
+        self.receive_flow.budgets()
+    }
+
+    /// Unique bytes accepted on a stream (excluding holes).
+    pub fn receive_stream_unique_bytes(&self, stream_id: u64) -> u64 {
+        self.receive_flow.stream_unique_bytes(stream_id)
+    }
+
+    /// Bytes of a stream the application has read.
+    pub fn receive_stream_consumed_bytes(&self, stream_id: u64) -> u64 {
+        self.receive_flow.stream_consumed_bytes(stream_id)
+    }
+
+    /// Highest stream offset observed, including bytes still missing.
+    pub fn receive_stream_highest_offset(&self, stream_id: u64) -> u64 {
+        self.receive_flow.stream_highest_offset(stream_id)
+    }
+
+    /// Bytes missing inside accepted stream spans (receive memory held by
+    /// holes) across all streams.
+    pub fn receive_hole_bytes(&self) -> u64 {
+        self.receive_flow.hole_bytes()
+    }
+
+    /// Bytes missing inside the accepted span of one stream.
+    pub fn receive_stream_hole_bytes(&self, stream_id: u64) -> u64 {
+        self.receive_flow.stream_hole_bytes(stream_id)
+    }
+
+    /// Whether the receive accounting identities hold.  Exposed so drivers and
+    /// tests can assert that two-level maxima, unique bytes and hole occupancy
+    /// still reconcile after any budget change.
+    pub fn receive_flow_reconciles(&self) -> bool {
+        self.receive_flow.reconciles()
     }
 
     pub fn reset_stream(&mut self, stream_id: u64, code: u64) -> Result<()> {

@@ -32,6 +32,28 @@ cargo run --bin streambraid-capture -- client.bin
 
 The client accepts `--drop 1,3` to discard selected outbound packet numbers. The loss timer later retransmits the missing stream intervals without spending new flow-control credit. Captures retain the exact v1/v2 datagrams and direction (`Sent`, `Received`, or `Dropped`).
 
+## Dynamic receive budgets
+
+`Connection::set_receive_budget(connection_window, stream_window)` adjusts the
+receive memory budget mid-connection. Absolute maxima already announced to the
+peer (`MaxData` / `MaxStreamData`) are never revoked:
+
+- stream data whose end is within the old maximum, and connection data within
+  the old `MaxData`, are still accepted while the old promise drains;
+- fresh data never widens the maximum, so a shrunk budget takes effect as soon
+  as the promised space is consumed;
+- repeating an identical budget emits no control frame, while an enlarged
+  budget is advertised immediately;
+- after the application consumes bytes (or fills a hole), freed space is
+  re-advertised at exactly the new budget (`consumed + budget`).
+
+`receive_maximums`, `receive_budget(s)`, `receive_outstanding_bytes`,
+`receive_hole_bytes` and `receive_flow_reconciles` expose the two-level maxima,
+unique accepted bytes and hole occupancy so callers can assert they still
+reconcile after an adjustment. `tests/budget.rs` covers the in-flight,
+no-advertisement, consumption-recovery and combined connection/stream shrink
+paths.
+
 ## Compatibility and failure controls
 
 `fixtures/v1-stream-packet.hex` stores the exact bytes of a real legacy packet generated through the production v1 encoder; the compatibility test decodes those bytes with the normal packet decoder. Version two length-prefixes every frame so unknown or malformed boundaries cannot consume the following control frame. The test suite also exposes deterministic loss, duplicate overlap, conflicting overlap, flow-limit, half-close, reset and connection-close paths.
